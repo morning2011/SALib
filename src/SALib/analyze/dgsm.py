@@ -15,6 +15,13 @@ def analyze(
     where each entry is a list of size D (the number of parameters) containing
     the indices in the same order as the parameter file.
 
+    ``vi`` and ``vi_std`` are the mean and standard deviation of the squared
+    finite-difference derivatives and retain the units of the model output
+    (squared).  ``dgsm`` is the dimensionless, output-unit-normalized DGSM
+    index and ``dgsm_conf`` is the normal-theory confidence half-width of the
+    bootstrap distribution of that same complete dimensionless estimator;
+    both are invariant to affine transformations (translation and non-zero
+    scaling) of the model output.
 
     Notes
     -----
@@ -123,22 +130,45 @@ def calc_vi_mean(base, perturbed, x_delta):
     return dfdx.mean()
 
 
+def dgsm_index(vi, base, bounds):
+    """Dimensionless DGSM index from the mean squared derivative.
+
+    ``vi`` is the mean of the squared finite-difference derivatives (units
+    ``output**2 / input**2``), ``np.var(base)`` is the variance of the base
+    model output (units ``output**2``) and ``bounds`` span the input range
+    (units ``input``).  The resulting index is therefore dimensionless and
+    invariant to affine (translation and non-zero scale) changes of the model
+    output units.
+    """
+    output_variance = np.var(base)
+    input_span_sq = (bounds[1] - bounds[0]) ** 2
+    return vi * input_span_sq / (output_variance * np.pi**2)
+
+
 def calc_dgsm(base, perturbed, x_delta, bounds, num_resamples, conf_level):
     """v_i sensitivity measure following Sobol and Kucherenko (2009).
     For comparison, total order S_tot <= dgsm
+
+    The confidence half-width is the normal multiplier times the bootstrap
+    standard deviation of the *complete* dimensionless DGSM estimator
+    (:func:`dgsm_index`), recomputed for every resample (including the output
+    variance denominator).  It therefore carries the same unit-free meaning as
+    the returned point estimate and is invariant to changes of the model
+    output units.  The dimensionful derivative statistic ``vi`` and its spread
+    ``vi_std`` are returned separately by :func:`calc_vi_stats`.
     """
-    D = np.var(base)
-    vi = calc_vi_mean(base, perturbed, x_delta)
-    dgsm = vi * (bounds[1] - bounds[0]) ** 2 / (D * np.pi**2)
+    dgsm = dgsm_index(calc_vi_mean(base, perturbed, x_delta), base, bounds)
 
     len_base = len(base)
-    s = np.empty(num_resamples)
+    dgsm_boot = np.empty(num_resamples)
     r = np.random.randint(len_base, size=(num_resamples, len_base))
     for i in range(num_resamples):
         r_i = r[i]
-        s[i] = calc_vi_mean(base[r_i], perturbed[r_i], x_delta[r_i])
+        vi_i = calc_vi_mean(base[r_i], perturbed[r_i], x_delta[r_i])
+        dgsm_boot[i] = dgsm_index(vi_i, base[r_i], bounds)
 
-    return dgsm, norm.ppf(0.5 + conf_level / 2.0) * s.std(ddof=1)
+    z_score = norm.ppf(0.5 + conf_level / 2.0)
+    return dgsm, z_score * dgsm_boot.std(ddof=1)
 
 
 def cli_parse(parser):
