@@ -7,6 +7,112 @@ from . import common_args
 from ..util import read_param_file, ResultDict, extract_group_names, _check_groups
 
 
+def _conditioning_slices(x: np.ndarray, S: int):
+    """Partition observations into at most ``S`` conditioning intervals.
+
+    Observations are ranked and split into slices of (as near as possible)
+    equal size. Unlike quantile thresholds applied with half-open value
+    masks, the partition is built on positions so that:
+
+    * every observation belongs to exactly one slice (no mass is lost at
+      the maximum value and no observation is counted twice);
+    * observations sharing the same value are never split across slices,
+      meaning the number of distinct slices simply reduces when the input
+      takes fewer distinct values than ``S``;
+    * the partition depends only on the order statistics of ``x`` and is
+      therefore invariant to row ordering.
+
+    Parameters
+    ----------
+    x : numpy.array
+        1-D array of input values (must not contain NaNs)
+    S : int
+        Requested number of conditioning intervals
+
+    Returns
+    -------
+    order : numpy.ndarray
+        Indices that sort ``x`` (stable sort)
+    edges : numpy.ndarray
+        Slice boundaries on the sorted positions. The observations of
+        slice ``s`` are ``order[edges[s]:edges[s + 1]]`` and every slice is
+        guaranteed to be non-empty.
+    """
+    n = x.shape[0]
+    order = np.argsort(x, kind="stable")
+    x_sorted = x[order]
+
+    # Initial boundaries: slices as close to equal size as possible, with
+    # the remainder distributed over the first slices.
+    base, remainder = divmod(n, S)
+    edges = np.empty(S + 1, dtype=int)
+    edges[0] = 0
+    edges[S] = n
+    pos = 0
+    for s in range(S):
+        pos += base + (1 if s < remainder else 0)
+        edges[s + 1] = pos
+
+    # Snap each internal boundary to the next position where the value
+    # actually changes so tied values are never split across slices.
+    for s in range(1, S):
+        e = edges[s]
+        while 0 < e < n and x_sorted[e - 1] == x_sorted[e]:
+            e += 1
+        edges[s] = e
+
+    # Snapping can collapse adjacent boundaries (or move one past another);
+    # keep only the strictly increasing ones. Empty "slices" simply drop
+    # out rather than producing undefined statistics.
+    edges = np.unique(edges)
+    return order, edges
+
+
+def _pawn_factor(x: np.ndarray, y: np.ndarray, S: int) -> np.ndarray:
+    """Compute the six PAWN summary statistics for a single factor.
+
+    NaNs in either the input or output are ignored, but the mass of all
+    *valid* observations is conserved across the conditioning slices.
+
+    Returns an array of NaNs if no valid observations are available.
+    """
+    valid = ~(np.isnan(x) | np.isnan(y))
+    if not valid.any():
+        return np.full(6, np.nan)
+
+    x_v = x[valid]
+    y_v = y[valid]
+
+    order, edges = _conditioning_slices(x_v, S)
+    y_sorted = y_v[order]
+
+    ks_values = np.empty(edges.shape[0] - 1)
+    for s in range(ks_values.shape[0]):
+        y_cond = y_sorted[edges[s] : edges[s + 1]]
+        # The reference is the empirical distribution of all valid
+        # observations, so a single conditioning interval coincides with
+        # it exactly and yields a distance of zero.
+        ks_values[s] = ks_2samp(y_cond, y_v).statistic
+
+    mean = np.mean(ks_values)
+    stdev = np.std(ks_values)
+    # The coefficient of variation is undefined when the mean is zero
+    # (e.g. an input that offers no distinguishable conditions); report
+    # zero rather than a spurious NaN or division error.
+    cv = stdev / mean if mean > 0.0 else 0.0
+
+    return np.array(
+        [
+            np.min(ks_values),
+            mean,
+            np.median(ks_values),
+            np.max(ks_values),
+            cv,
+            stdev,
+        ]
+    )
+
+
 def analyze(
     problem: Dict,
     X: np.ndarray,
@@ -52,6 +158,15 @@ def analyze(
 
     This implementation ignores all NaNs.
 
+    Conditioning intervals are formed by ranking the observations and
+    splitting them into (as near as possible) equally sized slices. Every
+    valid observation is assigned to exactly one slice, observations with
+    equal input values are never split across slices, and the result is
+    invariant to the ordering of the input rows. When an input takes fewer
+    distinct values than ``S`` (including a constant input, or ``S=1``),
+    the number of distinguishable intervals is reduced accordingly and no
+    spurious influence is reported.
+
     When applied to grouped factors, the analysis is conducted on each factor
     individually, and the mean of their results are reported.
 
@@ -95,7 +210,7 @@ def analyze(
     3. Baroni, G., Francke, T., 2020.
            An effective strategy for combining variance- and
            distribution-based global sensitivity analysis.
-           Environmental Modelling & Software, 134, 104851.
+           Environmental Modelling & Software 134, 104851.
            https://doi.org/10.1016/j.envsoft.2020.104851
 
     4. Baroni, G., Francke, T., 2020.
@@ -106,42 +221,17 @@ def analyze(
     if seed:
         np.random.seed(seed)
 
+    if not isinstance(S, (int, np.integer)) or S < 1:
+        raise ValueError("Number of conditioning intervals `S` must be an integer >= 1")
+
     D = problem["num_vars"]
     var_names, _ = extract_group_names(problem)
 
+    Y = np.asarray(Y)
+
     results = np.full((D, 6), np.nan)
-    temp_pawn = np.full((S, D), np.nan)
-
-    step = 1 / S
     for d_i in range(D):
-        seq = np.arange(0, 1 + step, step)
-        X_di = X[:, d_i]
-        X_q = np.nanquantile(X_di, seq)
-
-        for s in range(S):
-            Y_sel = Y[(X_di >= X_q[s]) & (X_di < X_q[s + 1])]
-            if len(Y_sel) == 0:
-                # no available samples
-                continue
-
-            # KD value
-            # Function returns a KS object which holds the KS statistic
-            # and p-value
-            # Note from scipy documentation:
-            # if the K-S statistic is small or the p-value is high, then
-            # we cannot reject the hypothesis that the distributions of
-            # the two samples are the same.
-            ks = ks_2samp(Y_sel, Y)
-            temp_pawn[s, d_i] = ks.statistic
-
-        p_ind = temp_pawn[:, d_i]
-        mins = np.nanmin(p_ind)
-        mean = np.nanmean(p_ind)
-        med = np.nanmedian(p_ind)
-        maxs = np.nanmax(p_ind)
-        stdev = np.nanstd(p_ind)
-        cv = np.nanstd(p_ind) / mean
-        results[d_i, :] = [mins, mean, med, maxs, cv, stdev]
+        results[d_i, :] = _pawn_factor(np.asarray(X[:, d_i]), Y, S)
 
     groups = _check_groups(problem)
     if groups:

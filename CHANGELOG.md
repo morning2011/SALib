@@ -3,6 +3,19 @@
 This changelog follows the format defined at:
 https://keepachangelog.com/en/1.0.0/
 
+## [Unreleased]
+
+### Fixed
+
+- PAWN: conditioning intervals are now built by ranking observations into
+  slices instead of applying quantile thresholds with half-open masks.
+  All valid observations are assigned to exactly one slice (mass is no
+  longer lost at the maximum or dropped/duplicated at slice boundaries),
+  observations with equal input values are never split across slices, and
+  the results are invariant to row ordering. A single conditioning
+  interval, or an input without distinguishable values (e.g. a constant),
+  now reports a distance of zero instead of spurious influence.
+
 ## [1.4.5]
 
 - Adjusted Saltelli sampling to follow recommendation of Owen (2020)
