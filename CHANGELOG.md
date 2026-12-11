@@ -11,6 +11,15 @@ https://keepachangelog.com/en/1.0.0/
 - Updated Sobol' G-function analytic results (PR #464, Issues #335 #461)
 - Sobol' analysis: Optional storage of intermediate resample results to allow analysis of variation (PR #462)
 
+### Fixed
+
+- DGSM finite-difference sampling: relative perturbations are now clipped only
+  against the distribution's actual support instead of its parameters, so
+  non-uniform inputs (e.g. `norm`, `lognorm`) keep the requested relative step
+  instead of collapsing to a single clipped value. Bounded distributions
+  (`unif`, `truncnorm`, `triang`, `logunif`, `weibull`) still respect their
+  boundaries; uniform-only problems produce identical samples as before.
+
 ### Documentation
 
 - Updated Salteli sampling examples to use powers of 2 following recommendations
